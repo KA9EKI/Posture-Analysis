@@ -1,0 +1,16 @@
+numpy==1.26.4
+opencv-python==4.11.0.86
+
+torch==2.4.1
+torchvision==0.19.1
+
+mmengine==0.10.7
+mmcv==2.1.0
+mmdet==3.3.0
+mmpose==1.3.2
+
+xtcocotools
+
+matplotlib
+scipy
+tqdm
