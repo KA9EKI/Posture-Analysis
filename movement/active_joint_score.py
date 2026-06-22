@@ -1,27 +1,42 @@
+"""Active joint fraction with confidence-aware denominator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
 import numpy as np
 
+from config.loader import VelocityConfig
+from movement.feature_utils import clip01, valid_velocities
+from movement.types import VelocityFrame
 
+
+@dataclass
 class ActiveJointScore:
+    """Fraction of visible joints moving above the configured speed threshold.
 
-    def __init__(self, threshold=20.0):
-        """
-        threshold:
-            velocity threshold (px/sec)
-            above which a joint is considered active
-        """
-        self.threshold = threshold
+    Formula:
+        ``active_joint_score = count(v_j >= active_velocity_px_s) / count(valid_j)``.
 
-    def compute(self, velocities):
+    The denominator is only valid joints, not all 14 SLP joints. This prevents
+    blankets or occlusions from making true visible motion look artificially
+    inactive.
+    """
 
-        if len(velocities) == 0:
-            return 0.0
+    config: VelocityConfig = VelocityConfig()
 
-        active_joints = np.sum(
-            velocities > self.threshold
+    def __init__(
+        self,
+        config: VelocityConfig | None = None,
+        threshold: float | None = None,
+    ) -> None:
+        self.config = config or VelocityConfig()
+        self.threshold = (
+            self.config.active_velocity_px_s if threshold is None else float(threshold)
         )
 
-        total_joints = len(velocities)
-
-        score = active_joints / total_joints
-
-        return float(score)
+    def compute(self, velocities: VelocityFrame | np.ndarray) -> float:
+        values = valid_velocities(velocities)
+        if values.size == 0:
+            return 0.0
+        return clip01(float(np.sum(values >= self.threshold)) / float(values.size))

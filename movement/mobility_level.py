@@ -1,31 +1,32 @@
-import numpy as np
+"""Compatibility normalized mobility proxy."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from config.loader import FeatureConfig
+from movement.feature_utils import clip01
 
 
+@dataclass
 class MobilityLevel:
+    """Estimate visible mobility from normalized movement features."""
+
+    config: FeatureConfig = FeatureConfig()
 
     def compute(
         self,
-        active_joint_score,
-        motion_energy,
-        immobile_seconds
-    ):
-
-        me_norm = min(
-            motion_energy / 50000.0,
-            1.0
-        )
-
+        active_joint_score: float,
+        motion_energy: float,
+        immobile_seconds: float,
+    ) -> float:
         immobile_penalty = min(
-            immobile_seconds / 300.0,
-            1.0
+            immobile_seconds / self.config.immobility_report_scale_s,
+            1.0,
         )
-
         mobility = (
-            0.5 * active_joint_score +
-            0.3 * me_norm -
-            0.2 * immobile_penalty
+            0.55 * active_joint_score
+            + 0.35 * motion_energy
+            - 0.20 * immobile_penalty
         )
-
-        return float(
-            np.clip(mobility, 0, 1)
-        )
+        return clip01(mobility)

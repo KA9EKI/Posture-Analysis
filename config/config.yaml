@@ -1,0 +1,81 @@
+paths:
+  pose_config: "mmpose/configs/body_2d_keypoint/rtmpose/coco/rtmpose_slp.py"
+  checkpoint: "models/rtmpose_slp.pth"
+  video_source: "data/vid-3.mp4"
+  session_log_dir: "logs/session_logs"
+  evaluation_output_dir: "outputs/evaluation"
+
+runtime:
+  device: "cuda:0"
+  display_width: 1280
+  display_height: 720
+  use_video_fps: true
+  fallback_fps: 30.0
+
+pose:
+  expected_keypoints: 14
+  confidence_threshold: 0.45
+  carry_forward_missing: true
+  keypoint_names:
+    - right_ankle
+    - right_knee
+    - right_hip
+    - left_hip
+    - left_knee
+    - left_ankle
+    - right_wrist
+    - right_elbow
+    - right_shoulder
+    - left_shoulder
+    - left_elbow
+    - left_wrist
+    - thorax
+    - head_top
+  torso_indices: [2, 3, 8, 9, 12]
+  limb_indices: [0, 1, 4, 5, 6, 7, 10, 11]
+
+filtering:
+  ema_alpha: 0.72
+  max_joint_jump_px: 80.0
+  min_valid_keypoints: 3
+
+velocity:
+  dead_zone_px: 2.0
+  max_velocity_px_s: 250.0
+  smoothing_alpha: 0.55
+  active_velocity_px_s: 18.0
+
+features:
+  motion_intensity_scale: 80.0
+  motion_energy_scale: 6500.0
+  stability_variance_scale: 900.0
+  immobility_motion_threshold: 0.08
+  immobility_report_scale_s: 300.0
+  frequency_window: 90
+  frequency_scale_hz: 2.5
+  rhythmicity_window: 128
+  rhythmicity_min_samples: 32
+  rhythmicity_min_hz: 0.5
+  rhythmicity_max_hz: 6.0
+  seizure_energy_threshold: 0.35
+  seizure_active_threshold: 0.25
+  seizure_rhythmicity_threshold: 0.45
+  seizure_sustain_s: 2.0
+
+state_classifier:
+  still_motion: 0.04
+  sleeping_immobility_s: 120.0
+  minor_motion: 0.18
+  normal_motion: 0.45
+  restless_motion: 0.65
+  restless_active: 0.35
+  seizure_score: 0.70
+
+calibration:
+  percentile: 95
+  min_samples: 100
+
+visualization:
+  confidence_draw_threshold: 0.45
+  font_scale: 0.58
+  line_height: 28

@@ -1,356 +1,181 @@
+"""ICU Posture Analysis Module entrypoint.
+
+Pipeline:
+    RTMPose -> KeypointPreprocessor -> VelocityCalculator ->
+    MovementFeatureExtractor -> MovementStateClassifier -> logging/overlay.
+
+The module is designed for SLP-14 lying-patient keypoints, where occlusion,
+blankets, sleep, and immobility are normal operating conditions.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
 import cv2
-import time
 
-from pose.pose_estimator import PoseEstimator
-
+from config import ICUPostureConfig, load_config
+from logs.session_logger import SessionLogger
+from movement.feature_extractor import MovementFeatureExtractor
+from movement.movement_state_classifier import MovementStateClassifier
+from movement.types import MovementFeatures, PatientState, PoseFrame
 from movement.velocity import VelocityCalculator
-from movement.motion_intensity import MotionIntensity
-from movement.active_joint_score import ActiveJointScore
-from movement.motion_energy import MotionEnergy
-from movement.body_stability import BodyStability
-from movement.immobility import ImmobilityTracker
-from movement.rhythmicity import RhythmicityDetector
-from movement.seizure_score import SeizureScore
-from movement.distress_score import DistressScore
-from pose.pose_utils import KeypointSmoother
-from movement.movement_distress import MovementDistress
-from movement.mobility_level import MobilityLevel
-from movement.fall_risk import FallRisk
-from movement.seizure_risk import SeizureRisk
-
-smoother = KeypointSmoother(
-    window_size=5,
-    alpha=0.9
-)
+from pose.pose_estimator import PoseEstimator
+from pose.pose_utils import KeypointPreprocessor
+from visualization.overlay import ICUOverlay
 
 
-CONFIG = "mmpose/configs/body_2d_keypoint/rtmpose/coco/rtmpose_slp.py"
-CHECKPOINT = "models/rtmpose_slp.pth"
+def _video_timing(
+    cap: cv2.VideoCapture,
+    frame_index: int,
+    config: ICUPostureConfig,
+) -> tuple[float, float]:
+    """Return ``(timestamp, dt)`` from video metadata with safe fallback."""
 
-DEVICE = "cuda:0"
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not fps or fps <= 0:
+        fps = config.runtime.fallback_fps
+
+    if config.runtime.use_video_fps:
+        timestamp = frame_index / fps
+        dt = 1.0 / fps
+        return timestamp, dt
+
+    timestamp = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+    if frame_index == 0:
+        return timestamp, 1.0 / fps
+    previous = max((frame_index - 1) / fps, 0.0)
+    return timestamp, max(timestamp - previous, 1.0 / fps)
 
 
-def main():
+def _draw_and_show(
+    frame,
+    overlay: ICUOverlay,
+    pose_frame: PoseFrame | None,
+    features: MovementFeatures | None,
+    state: PatientState | None,
+    config: ICUPostureConfig,
+) -> None:
+    annotated = overlay.draw(frame, pose_frame, features, state)
+    annotated = cv2.resize(
+        annotated,
+        (config.runtime.display_width, config.runtime.display_height),
+    )
+    cv2.imshow("ICU Posture Analysis", annotated)
 
-    # -------------------------
-    # Pose Estimator
-    # -------------------------
+
+def run(config: ICUPostureConfig) -> Path:
+    """Run posture analysis and return the CSV session log path."""
 
     pose = PoseEstimator(
-        config_path=CONFIG,
-        checkpoint_path=CHECKPOINT,
-        device=DEVICE
+        config_path=config.paths.pose_config,
+        checkpoint_path=config.paths.checkpoint,
+        device=config.runtime.device,
+        expected_keypoints=config.pose.expected_keypoints,
     )
-
-    # -------------------------
-    # Feature Modules
-    # -------------------------
-
-    velocity_calc = VelocityCalculator()
-
-    motion_intensity = MotionIntensity()
-
-    active_joint_score = ActiveJointScore(
-        threshold=20.0
+    preprocessor = KeypointPreprocessor(config.pose, config.filtering)
+    velocity = VelocityCalculator(config.velocity)
+    features = MovementFeatureExtractor(
+        feature_config=config.features,
+        velocity_config=config.velocity,
+        pose_config=config.pose,
     )
+    classifier = MovementStateClassifier(config.state_classifier)
+    overlay = ICUOverlay(config.visualization)
 
-    motion_energy = MotionEnergy()
-
-    body_stability = BodyStability(
-        history_size=30
-    )
-
-    immobility = ImmobilityTracker(
-        motion_threshold=10.0
-    )
-
-    rhythmicity = RhythmicityDetector(
-        history_size=128
-    )
-
-    seizure_detector = SeizureScore()
-
-    distress_detector = DistressScore()
-
-    movement_distress_detector = MovementDistress()
-
-    mobility_detector = MobilityLevel()
-
-    fall_risk_detector = FallRisk()
-
-    seizure_risk_detector = SeizureRisk()
-
-    # -------------------------
-    # Camera
-    # -------------------------
-
-    cap = cv2.VideoCapture('data/video.mp4')
-
+    cap = cv2.VideoCapture(config.paths.video_source)
     if not cap.isOpened():
-        print("Failed to open webcam")
-        return
+        raise RuntimeError(f"Failed to open video source: {config.paths.video_source}")
 
-    prev_time = time.time()
+    frame_index = 0
+    with SessionLogger(config.paths.session_log_dir) as logger:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
 
-    print("Press Q to quit")
+            timestamp, dt = _video_timing(cap, frame_index, config)
+            keypoints, scores = pose.get_pose(frame)
 
-    while True:
+            pose_frame: PoseFrame | None = None
+            movement_features: MovementFeatures | None = None
+            state: PatientState | None = None
 
-        ret, frame = cap.read()
+            if keypoints is not None and scores is not None:
+                pose_frame = preprocessor.process(keypoints, scores, dt, timestamp)
+                if pose_frame is not None:
+                    velocity_frame = velocity.compute(pose_frame=pose_frame)
+                    movement_features = features.compute(pose_frame, velocity_frame)
+                    state = classifier.classify(movement_features)
+                    logger.write(timestamp, movement_features, state)
 
-        if not ret:
-            break
+            _draw_and_show(frame, overlay, pose_frame, movement_features, state, config)
+            frame_index += 1
 
-        # -------------------------
-        # Timing
-        # -------------------------
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
 
-        current_time = time.time()
-
-        dt = current_time - prev_time
-
-        prev_time = current_time
-
-        # avoid divide-by-zero
-        dt = max(dt, 0.001)
-
-        # -------------------------
-        # Pose Estimation
-        # -------------------------
-
-        keypoints, scores = pose.get_pose(frame)
-
-        if keypoints is not None:
-
-            # -------------------------
-            # Velocity
-            # -------------------------
-            keypoints = smoother.smooth(
-                keypoints
-            )
-
-            velocities = velocity_calc.compute(
-                keypoints=keypoints,
-                scores=scores,
-                dt=dt
-            )
-
-            # -------------------------
-            # Motion Features
-            # -------------------------
-
-            mi = motion_intensity.compute(
-                velocities
-            )
-
-            ajs = active_joint_score.compute(
-                velocities
-            )
-
-            me = motion_energy.compute(
-                velocities
-            )
-
-            stability = body_stability.compute(
-                keypoints
-            )
-
-            immobile_seconds = immobility.compute(
-                mi
-            )
-
-            rh_score = rhythmicity.compute(
-                mi
-            )
-
-            seizure_score = seizure_detector.compute(
-                motion_energy=me,
-                active_joint_score=ajs,
-                rhythmicity=rh_score
-            )
-
-            distress_score = distress_detector.compute(
-                motion_intensity=mi,
-                active_joint_score=ajs,
-                body_stability=stability,
-                immobile_seconds=immobile_seconds,
-                seizure_score=seizure_score
-            )
-
-            movement_distress = movement_distress_detector.compute(
-                posture_distress_score=distress_score,
-                motion_intensity=mi,
-                motion_energy=me
-            )
-
-            mobility_level = mobility_detector.compute(
-                active_joint_score=ajs,
-                motion_energy=me,
-                immobile_seconds=immobile_seconds
-            )
-
-            fall_risk = fall_risk_detector.compute(
-                motion_intensity=mi,
-                body_stability=stability
-            )
-
-            seizure_risk = seizure_risk_detector.compute(
-                seizure_score=seizure_score,
-                rhythmicity=rh_score
-            )  
-
-            pose_state = {
-                "movement_distress": movement_distress,
-                "mobility_level": mobility_level,
-                "fall_risk": fall_risk,
-                "seizure_risk": seizure_risk
-            }
-            # -------------------------
-            # Draw Keypoints
-            # -------------------------
-
-            for (x, y), conf in zip(
-                keypoints,
-                scores
-            ):
-
-                if conf < 0.5:
-                    continue
-
-                cv2.circle(
-                    frame,
-                    (int(x), int(y)),
-                    4,
-                    (0, 255, 0),
-                    -1
-                )
-
-            # -------------------------
-            # Overlay Metrics
-            # -------------------------
-
-            # cv2.putText(
-            #     frame,
-            #     f"Motion Intensity: {mi:.2f}",
-            #     (20, 30),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Active Joint Score: {ajs:.2f}",
-            #     (20, 60),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Motion Energy: {me:.2f}",
-            #     (20, 90),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Body Stability: {stability:.3f}",
-            #     (20, 120),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Immobile: {immobile_seconds:.1f}s",
-            #     (20, 150),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Rhythmicity: {rh_score:.2f}",
-            #     (20, 180),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 0),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Seizure Score: {seizure_score:.2f}",
-            #     (20, 210),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 255, 255),
-            #     2
-            # )
-
-            # cv2.putText(
-            #     frame,
-            #     f"Distress Score: {distress_score:.2f}",
-            #     (20, 240),
-            #     cv2.FONT_HERSHEY_SIMPLEX,
-            #     0.6,
-            #     (0, 0, 255),
-            #     2
-            # )
-
-            cv2.putText(frame, f"Move Distress: {movement_distress:.2f}", (20, 270),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,255,255), 2)
-
-            cv2.putText(frame, f"Mobility: {mobility_level:.2f}", (20, 300),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,0), 2)
-
-            cv2.putText(frame, f"Fall Risk: {fall_risk:.2f}", (20, 330),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,128,255), 2)
-
-            cv2.putText(frame, f"Seizure Risk: {seizure_risk:.2f}", (20, 360),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,255), 2)
-            # -------------------------
-            # Terminal Output
-            # -------------------------
-
-            # print(
-            #     f"MI={mi:.2f} | "
-            #     f"AJS={ajs:.2f} | "
-            #     f"ME={me:.2f} | "
-            #     f"STAB={stability:.3f} | "
-            #     f"IMM={immobile_seconds:.1f}s | "
-            #     f"RH={rh_score:.2f} | "
-            #     f"SEIZ={seizure_score:.2f} | "
-            #     f"DIST={distress_score:.2f}"
-            # )
-
-            print(pose_state)
-        
-        frame = cv2.resize(frame, (1280, 720))
-
-        cv2.imshow(
-            "ICU Posture Analysis",
-            frame
-        )
-
-        key = cv2.waitKey(1)
-
-        if key == ord('q'):
-            break
+        log_path = logger.path
 
     cap.release()
     cv2.destroyAllWindows()
+    return log_path
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse command-line arguments."""
+
+    parser = argparse.ArgumentParser(description="Run ICU posture analysis.")
+    parser.add_argument(
+        "--config",
+        default="config/config.yaml",
+        help="Path to YAML configuration.",
+    )
+    parser.add_argument(
+        "--video",
+        default=None,
+        help="Optional video source override.",
+    )
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Optional MMPose device override, such as cpu or cuda:0.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    """CLI entrypoint."""
+
+    args = parse_args()
+    config = load_config(args.config)
+    if args.video is not None or args.device is not None:
+        config = ICUPostureConfig(
+            paths=type(config.paths)(
+                **{
+                    **config.paths.__dict__,
+                    "video_source": args.video or config.paths.video_source,
+                }
+            ),
+            runtime=type(config.runtime)(
+                **{
+                    **config.runtime.__dict__,
+                    "device": args.device or config.runtime.device,
+                }
+            ),
+            pose=config.pose,
+            filtering=config.filtering,
+            velocity=config.velocity,
+            features=config.features,
+            state_classifier=config.state_classifier,
+            calibration=config.calibration,
+            visualization=config.visualization,
+        )
+
+
+    log_path = run(config)
+    print(f"Session log saved to {log_path}")
 
 
 if __name__ == "__main__":

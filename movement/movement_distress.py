@@ -1,29 +1,34 @@
-import numpy as np
+"""Compatibility wrapper for movement distress proxy."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from movement.feature_utils import clip01
 
 
+@dataclass
 class MovementDistress:
+    """Combine normalized posture distress and movement features.
+
+    Inputs are expected to already be normalized to ``[0, 1]``. This class is
+    retained for integrations that still consume a scalar movement-distress
+    proxy; new ICU code should prefer ``PatientState``.
+    """
+
+    posture_weight: float = 0.5
+    intensity_weight: float = 0.3
+    energy_weight: float = 0.2
 
     def compute(
         self,
-        posture_distress_score,
-        motion_intensity,
-        motion_energy
-    ):
-
-        mi_norm = min(
-            motion_intensity / 50.0,
-            1.0
-        )
-
-        me_norm = min(
-            motion_energy / 50000.0,
-            1.0
-        )
-
+        posture_distress_score: float,
+        motion_intensity: float,
+        motion_energy: float,
+    ) -> float:
         score = (
-            0.5 * posture_distress_score +
-            0.3 * mi_norm +
-            0.2 * me_norm
+            self.posture_weight * posture_distress_score
+            + self.intensity_weight * motion_intensity
+            + self.energy_weight * motion_energy
         )
-
-        return float(np.clip(score, 0, 1))
+        return clip01(score)
