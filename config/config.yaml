@@ -1,7 +1,7 @@
 paths:
   pose_config: "mmpose/configs/body_2d_keypoint/rtmpose/coco/rtmpose_slp.py"
-  checkpoint: "models/rtmpose_slp.pth"
-  video_source: "data/vid-3.mp4"
+  checkpoint: "models/rtmpose_slp_v2.pth"
+  video_source: "data/vid-8.mp4"
   session_log_dir: "logs/session_logs"
   evaluation_output_dir: "outputs/evaluation"
 

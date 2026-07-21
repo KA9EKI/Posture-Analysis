@@ -1,3 +1,4 @@
+
 """ICU Posture Analysis Module entrypoint.
 
 Pipeline:
@@ -11,9 +12,12 @@ blankets, sleep, and immobility are normal operating conditions.
 from __future__ import annotations
 
 import argparse
+import time
+from datetime import datetime, timezone
 from pathlib import Path
-
+import threading
 import cv2
+import requests
 
 from config import ICUPostureConfig, load_config
 from logs.session_logger import SessionLogger
@@ -24,6 +28,45 @@ from movement.velocity import VelocityCalculator
 from pose.pose_estimator import PoseEstimator
 from pose.pose_utils import KeypointPreprocessor
 from visualization.overlay import ICUOverlay
+
+print("\n  PATIENT SELECTION — POSTURE ANALYSIS")
+print("  1. P001 — Vivaan Gupta (Bed 01)")
+print("  2. P002 — Aarav Sharma (Bed 02)")
+entry = input("Select patient (1/2, default 1): ").strip()
+PATIENT_ID = "P002" if entry == "2" else "P001"
+print(f"  >>> Monitoring: {PATIENT_ID} <<<\n")
+
+BACKEND_URL = f"http://172.20.10.2:8000/api/pose/{PATIENT_ID}"
+STREAM_URL  = "http://172.20.10.2:8000/api/stream/pose"
+
+
+def send_to_backend(posture_features):
+    try:
+        requests.post(
+            BACKEND_URL,
+            json=posture_features,
+            timeout=1,
+        )
+    except Exception as e:
+        print(f"[Backend Error] {e}")
+
+def send_frame_to_backend(frame):
+    def worker():
+        try:
+            _, buffer = cv2.imencode(".jpg", frame)
+
+            requests.post(
+                STREAM_URL,
+                files={
+                    "frame": ("frame.jpg", buffer.tobytes(), "image/jpeg")
+                },
+                timeout=0.2,
+            )
+
+        except Exception:
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def _video_timing(
@@ -57,12 +100,27 @@ def _draw_and_show(
     state: PatientState | None,
     config: ICUPostureConfig,
 ) -> None:
-    annotated = overlay.draw(frame, pose_frame, features, state)
+    annotated = overlay.draw(
+        frame,
+        pose_frame,
+        features,
+        state,
+    )
+
     annotated = cv2.resize(
         annotated,
-        (config.runtime.display_width, config.runtime.display_height),
+        (
+            config.runtime.display_width,
+            config.runtime.display_height,
+        )
     )
-    cv2.imshow("ICU Posture Analysis", annotated)
+
+    send_frame_to_backend(annotated)
+
+    cv2.imshow(
+        "ICU Posture Analysis",
+        annotated,
+    )
 
 
 def run(config: ICUPostureConfig) -> Path:
@@ -107,8 +165,23 @@ def run(config: ICUPostureConfig) -> Path:
                 if pose_frame is not None:
                     velocity_frame = velocity.compute(pose_frame=pose_frame)
                     movement_features = features.compute(pose_frame, velocity_frame)
+                    timestamp_unix = time.time()
+                    posture_features = {
+                        "timestamp_unix": timestamp_unix,
+                        "patient_id": PATIENT_ID,
+                        "motion_intensity": movement_features.motion_intensity,
+                        "active_joint_score": movement_features.active_joint_score,
+                        "motion_energy": movement_features.motion_energy,
+                        "movement_frequency": movement_features.movement_frequency,
+                        "rhythmicity": movement_features.rhythmicity,
+                        "body_stability": movement_features.body_stability,
+                        "immobility_duration": movement_features.immobility_duration_s,
+                        "seizure_like_score": movement_features.seizure_like_score,
+                        "confidence": 1.0,
+                    }
+                    send_to_backend(posture_features)
                     state = classifier.classify(movement_features)
-                    logger.write(timestamp, movement_features, state)
+                    logger.write(timestamp,dt, movement_features, state)
 
             _draw_and_show(frame, overlay, pose_frame, movement_features, state, config)
             frame_index += 1
